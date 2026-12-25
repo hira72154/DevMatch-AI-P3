@@ -7,6 +7,7 @@ import random
 from pathlib import Path
 
 import torch
+import mlflow
 from torch import nn
 from torch.utils.data import DataLoader
 from sklearn.metrics import accuracy_score, f1_score
@@ -23,7 +24,9 @@ SEED = 42
 EPOCHS = 60
 PATIENCE = 8
 
-# 12 experiments covering all required hyperparameter ranges.
+MLFLOW_TRACKING_URI = "sqlite:///mlflow.db"
+MLFLOW_EXPERIMENT_NAME = "DevMatch-AI-P3-Hyperparameter-Tuning"
+
 CONFIGS = [
     {"lr": 0.01,  "batch_size": 16, "hidden1": 64,  "hidden2": 32, "dropout": 0.1, "optimizer": "Adam", "use_stars": True},
     {"lr": 0.003, "batch_size": 32, "hidden1": 128, "hidden2": 64, "dropout": 0.3, "optimizer": "SGD",  "use_stars": False},
@@ -51,7 +54,6 @@ def run_experiment(config, experiment_number):
 
     set_seed()
 
-    # Prepare data without overwriting the saved preprocessor.
     data = prepare_data(
         use_stars=config["use_stars"],
         save=False
@@ -102,80 +104,106 @@ def run_experiment(config, experiment_number):
     best_weights = None
     patience_counter = 0
 
-    for epoch in range(1, EPOCHS + 1):
+    # One MLflow run for each configuration.
+    with mlflow.start_run(
+        run_name=f"tuning_experiment_{experiment_number:02d}"
+    ):
+        mlflow.log_params({
+            **config,
+            "experiment_number": experiment_number,
+            "epochs": EPOCHS,
+            "patience": PATIENCE,
+            "seed": SEED,
+        })
 
-        # Training phase
-        model.train()
-        train_loss_total = 0.0
+        for epoch in range(1, EPOCHS + 1):
 
-        for features, labels in train_loader:
-            outputs = model(features)
-            loss = criterion(outputs, labels)
+            # Training phase
+            model.train()
+            train_loss_total = 0.0
 
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-
-            train_loss_total += loss.item() * features.size(0)
-
-        train_loss = train_loss_total / len(train_dataset)
-
-        # Validation phase
-        model.eval()
-        val_loss_total = 0.0
-        all_predictions = []
-        all_labels = []
-
-        with torch.no_grad():
-            for features, labels in val_loader:
+            for features, labels in train_loader:
                 outputs = model(features)
                 loss = criterion(outputs, labels)
 
-                val_loss_total += loss.item() * features.size(0)
+                optimizer.zero_grad()
+                loss.backward()
+                optimizer.step()
 
-                predictions = torch.argmax(outputs, dim=1)
-                all_predictions.extend(predictions.cpu().tolist())
-                all_labels.extend(labels.cpu().tolist())
+                train_loss_total += loss.item() * features.size(0)
 
-        val_loss = val_loss_total / len(val_dataset)
+            train_loss = train_loss_total / len(train_dataset)
 
-        val_accuracy = accuracy_score(
-            all_labels,
-            all_predictions
-        )
+            # Validation phase
+            model.eval()
+            val_loss_total = 0.0
+            all_predictions = []
+            all_labels = []
 
-        val_f1 = f1_score(
-            all_labels,
-            all_predictions,
-            zero_division=0
-        )
+            with torch.no_grad():
+                for features, labels in val_loader:
+                    outputs = model(features)
+                    loss = criterion(outputs, labels)
 
-        # Save weights from the epoch with lowest validation loss.
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            best_val_accuracy = val_accuracy
-            best_val_f1 = val_f1
-            best_epoch = epoch
-            best_weights = copy.deepcopy(model.state_dict())
-            patience_counter = 0
-        else:
-            patience_counter += 1
+                    val_loss_total += loss.item() * features.size(0)
 
-        if patience_counter >= PATIENCE:
-            break
+                    predictions = torch.argmax(outputs, dim=1)
+                    all_predictions.extend(predictions.cpu().tolist())
+                    all_labels.extend(labels.cpu().tolist())
 
-    # Restore the best validation-loss weights.
-    if best_weights is not None:
-        model.load_state_dict(best_weights)
+            val_loss = val_loss_total / len(val_dataset)
 
-    result = {
-        "experiment": experiment_number,
-        **config,
-        "best_epoch": best_epoch,
-        "best_val_loss": round(best_val_loss, 4),
-        "val_accuracy": round(best_val_accuracy, 4),
-        "val_f1": round(best_val_f1, 4),
-    }
+            val_accuracy = accuracy_score(
+                all_labels,
+                all_predictions
+            )
+
+            val_f1 = f1_score(
+                all_labels,
+                all_predictions,
+                zero_division=0
+            )
+
+            # Log epoch-level metrics.
+            mlflow.log_metrics({
+                "train_loss": train_loss,
+                "val_loss": val_loss,
+                "val_accuracy": val_accuracy,
+                "val_f1": val_f1,
+            }, step=epoch)
+
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                best_val_accuracy = val_accuracy
+                best_val_f1 = val_f1
+                best_epoch = epoch
+                best_weights = copy.deepcopy(model.state_dict())
+                patience_counter = 0
+            else:
+                patience_counter += 1
+
+            if patience_counter >= PATIENCE:
+                break
+
+        if best_weights is not None:
+            model.load_state_dict(best_weights)
+
+        result = {
+            "experiment": experiment_number,
+            **config,
+            "best_epoch": best_epoch,
+            "best_val_loss": round(best_val_loss, 4),
+            "val_accuracy": round(best_val_accuracy, 4),
+            "val_f1": round(best_val_f1, 4),
+        }
+
+        # Log final best metrics.
+        mlflow.log_metrics({
+            "best_val_loss": best_val_loss,
+            "best_val_accuracy": best_val_accuracy,
+            "best_val_f1": best_val_f1,
+            "best_epoch": best_epoch,
+        })
 
     print(
         f"Experiment {experiment_number}/12 | "
@@ -190,10 +218,15 @@ def run_experiment(config, experiment_number):
 def main():
     MODEL_DIR.mkdir(exist_ok=True)
 
+    # Configure MLflow.
+    mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
+
+    mlflow.set_experiment(MLFLOW_EXPERIMENT_NAME)
+
     results = []
 
     print("=" * 65)
-    print("DEVMatch AI - HYPERPARAMETER TUNING")
+    print("DEVMATCH AI - HYPERPARAMETER TUNING WITH MLFLOW")
     print("Selection metric: Validation Accuracy")
     print("=" * 65)
 
@@ -204,7 +237,6 @@ def main():
         result = run_experiment(config, number)
         results.append(result)
 
-    # Select the experiment with highest validation accuracy.
     best_result = max(
         results,
         key=lambda item: item["val_accuracy"]
@@ -229,7 +261,8 @@ def main():
 
     print(f"\nAll results saved to: {results_path}")
     print(f"Best configuration saved to: {best_path}")
-    print("\nNote: Test data was NOT used during tuning.")
+    print("\nAll 12 experiments logged to MLflow.")
+    print("Note: Test data was NOT used during tuning.")
 
 
 if __name__ == "__main__":
