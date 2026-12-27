@@ -24,13 +24,13 @@ from src.tracking import setup_mlflow
 # -------------------- CONFIGURATION --------------------
 
 SEED = 42
-BATCH_SIZE = 64
-LEARNING_RATE = 0.001
+BATCH_SIZE = 32
+LEARNING_RATE = 0.002368187221786679
 EPOCHS = 100
 PATIENCE = 10
 HIDDEN1 = 64
 HIDDEN2 = 32
-DROPOUT = 0.5
+DROPOUT = 0.3250072209637667
 
 ROOT = Path(__file__).resolve().parent.parent
 MODEL_DIR = ROOT / "models"
@@ -88,6 +88,8 @@ print("Test samples:", len(test_dataset))
 
 
 # -------------------- MODEL SETUP --------------------
+
+torch.manual_seed(SEED)
 
 model = RepoClassifier(
     n_inputs=train_X.shape[1],

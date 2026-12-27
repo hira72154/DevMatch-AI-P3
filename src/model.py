@@ -1,4 +1,3 @@
-"""Neural network (MLP) that classifies a repository."""
 from torch import nn
 
 
@@ -12,8 +11,8 @@ class RepoClassifier(nn.Module):
             nn.Linear(hidden1, hidden2),
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(hidden2, 2),   # 2 scores: not beginner / beginner-friendly
+            nn.Linear(hidden2, 2),
         )
 
     def forward(self, x):
-        return self.layers(x)        # raw scores, CrossEntropyLoss applies softmax
+        return self.layers(x)
