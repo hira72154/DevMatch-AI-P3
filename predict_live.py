@@ -1,8 +1,8 @@
-
 import os
 import argparse
 
 import joblib
+import mlflow
 import numpy as np
 import pandas as pd
 import requests
@@ -10,6 +10,7 @@ import torch
 from dotenv import load_dotenv
 
 from src.model import RepoClassifier
+from src.tracking import setup_mlflow
 from src.data import (
     REFERENCE_DATE,
     NUMERIC,
@@ -70,6 +71,7 @@ print("PyTorch model loaded successfully!")
 # Fetch GitHub repository
 # --------------------------------------------------
 
+@mlflow.trace
 def fetch_repo(full_name):
     url = f"https://api.github.com/repos/{full_name}"
 
@@ -86,6 +88,7 @@ def fetch_repo(full_name):
 # Build features exactly like training data
 # --------------------------------------------------
 
+@mlflow.trace
 def build_live_features(repo):
 
     created = pd.to_datetime(repo["created_at"], utc=True)
@@ -131,6 +134,7 @@ def build_live_features(repo):
 # Predict repository
 # --------------------------------------------------
 
+@mlflow.trace
 def predict_live(full_name):
 
     repo = fetch_repo(full_name)
@@ -189,6 +193,8 @@ if __name__ == "__main__":
     )
 
     args = parser.parse_args()
+
+    setup_mlflow("DevMatch-AI-P3-Live-Prediction")
 
     try:
 
