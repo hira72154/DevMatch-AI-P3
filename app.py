@@ -1,309 +1,352 @@
-"""DevMatch AI - Streamlit app.
-
-Run from the project root:
-    streamlit run app.py
-"""
 import json
 import os
 import re
+from html import escape
 
+import joblib
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import requests
 import streamlit as st
+import torch
 
-# On Streamlit Community Cloud the GitHub token comes from the app secrets.
-# Locally it is read from the .env file by src/predict.py.
 try:
     if "GITHUB_TOKEN" in st.secrets:
         os.environ["GITHUB_TOKEN"] = st.secrets["GITHUB_TOKEN"]
 except Exception:
     pass
 
-from src.predict import model, build_features, fetch_repo, HEADERS  # noqa: E402
+from src.model import RepoClassifier
+from src.predict import HEADERS, build_features, fetch_repo, model
 
-st.set_page_config(page_title="DevMatch AI", layout="wide")
+st.set_page_config(page_title="DevMatch AI", page_icon=":material/fork_right:", layout="wide")
 
-TRAIN_MIN_STARS, TRAIN_MAX_STARS = 50, 10000
+MIN_STARS, MAX_STARS = 50, 10000
 LANGUAGES = ["Python", "JavaScript", "Java", "TypeScript", "C++", "Go", "Rust", "C#"]
-GREEN, RED, INDIGO, AMBER, CYAN = "#16a34a", "#dc2626", "#4f46e5", "#f59e0b", "#06b6d4"
+EXAMPLES = ["robotframework/SeleniumLibrary", "wevm/wagmi", "miurla/morphic"]
+TEAL, GOLD, INK, MUTED, LINE, BRICK = (
+    "#0B6B5B", "#E3A008", "#15282B", "#52686B", "#CFDCD9", "#A63D2F")
+NETWORK, FOREST = "PyTorch network", "Random Forest"
+MODEL_COLORS = {NETWORK: TEAL, FOREST: GOLD}
 
-# ------------------------------------------------------------------ styling
 st.markdown("""
 <style>
-.hero {background: linear-gradient(120deg, #4f46e5, #06b6d4); padding: 28px 32px;
-       border-radius: 16px; color: white; margin-bottom: 18px;}
-.hero h1 {margin: 0; font-size: 2.3rem; color: white;}
-.hero p {margin: 6px 0 0 0; opacity: .92; font-size: 1.05rem;}
-.card {background: #f8fafc; border: 1px solid #e2e8f0; border-left: 6px solid #4f46e5;
-       padding: 14px 18px; border-radius: 12px; margin-bottom: 10px;}
-.card .label {color: #64748b; font-size: .78rem; text-transform: uppercase; letter-spacing: .06em;}
-.card .value {color: #0f172a; font-size: 1.6rem; font-weight: 700;}
-.verdict {padding: 18px 22px; border-radius: 14px; font-size: 1.25rem; font-weight: 600; margin-bottom: 14px;}
-.verdict.good {background: #dcfce7; color: #166534; border: 1px solid #86efac;}
-.verdict.bad {background: #fee2e2; color: #991b1b; border: 1px solid #fca5a5;}
+.block-container {max-width: 1120px; padding-top: 2.5rem; padding-bottom: 4rem;}
+.masthead {background: #0B3B3A; color: #fff; padding: 34px 38px 32px; border-radius: 6px;
+  margin-bottom: 14px;}
+.masthead .title {font-family: 'Bricolage Grotesque', sans-serif; font-weight: 800;
+  font-size: clamp(2rem, 4.5vw, 3.1rem); line-height: 1.05; letter-spacing: -.02em;}
+.masthead p {margin: 12px 0 0; max-width: 62ch; font-size: 1.08rem; line-height: 1.55;
+  color: #D5E6E2;}
+.repo-name {font-family: 'Bricolage Grotesque', sans-serif; font-weight: 700;
+  font-size: 1.75rem; line-height: 1.2; overflow-wrap: anywhere; margin-top: 10px;}
+.repo-about {color: #52686B; max-width: 75ch; margin-top: 4px;}
+.facts {display: flex; flex-wrap: wrap; gap: 10px 34px; margin: 18px 0 26px;}
+.facts span {color: #52686B;}
+.facts b {display: block; color: #15282B; font-size: 1.2rem; font-variant-numeric: tabular-nums;}
+.verdict {font-size: 1.2rem; font-weight: 600; padding: 14px 18px; border-radius: 6px;}
+.verdict.yes {background: #DDF0EA; color: #084C41;}
+.verdict.no {background: #F8E4DF; color: #7E2A1F;}
+.verdict.split {background: #FCF1D3; color: #6B4A00;}
+.scale {margin: 34px 0 10px;}
+.scale-row {display: grid; grid-template-columns: 150px 1fr 64px; gap: 16px;
+  align-items: center; margin-bottom: 16px;}
+.scale-row .who {font-weight: 600;}
+.scale-row .pct {font-weight: 700; font-size: 1.25rem; text-align: right;
+  font-variant-numeric: tabular-nums;}
+.track {position: relative; height: 18px; background: #E4ECEA; border-radius: 3px;}
+.track .fill {position: absolute; inset: 0 auto 0 0; border-radius: 3px;}
+.track .half {position: absolute; left: 50%; top: -6px; bottom: -6px; width: 2px;
+  background: #15282B;}
+.scale-note {color: #52686B; font-size: .95rem;}
+@media (max-width: 640px) {
+  .masthead {padding: 24px 22px;}
+  .scale-row {grid-template-columns: 1fr 60px;}
+  .scale-row .track {grid-column: 1 / -1; grid-row: 2;}
+}
 </style>
+<div class="masthead">
+  <div class="title">DevMatch AI</div>
+  <p>Find GitHub projects that welcome new contributors. Two models, a PyTorch neural network
+  and a Random Forest, estimate how likely a repository is to have open
+  &ldquo;good first issue&rdquo; tasks.</p>
+</div>
 """, unsafe_allow_html=True)
-
-st.markdown(
-    '<div class="hero"><h1>DevMatch AI</h1>'
-    '<p>Discover beginner-friendly open-source projects with a Scikit-learn model.</p></div>',
-    unsafe_allow_html=True,
-)
-
-
-# ------------------------------------------------------------------ helpers
-def card(label, value, color=INDIGO):
-    return (f'<div class="card" style="border-left-color:{color}">'
-            f'<div class="label">{label}</div><div class="value">{value}</div></div>')
 
 
 def parse_repo_name(text):
-    """Accepts 'owner/repo' or a full GitHub URL and returns 'owner/repo'."""
     text = text.strip().rstrip("/")
-    m = re.search(r"github\.com/([^/\s]+)/([^/\s#?]+)", text)
-    if m:
-        return f"{m.group(1)}/{m.group(2)}"
+    match = re.search(r"github\.com/([^/\s]+)/([^/\s#?]+)", text)
+    if match:
+        return f"{match.group(1)}/{match.group(2)}"
     if re.fullmatch(r"[\w.-]+/[\w.-]+", text):
         return text
     return None
 
 
-def gauge(prob):
-    color = GREEN if prob >= 0.5 else RED
-    fig = go.Figure(go.Indicator(
-        mode="gauge+number",
-        value=prob * 100,
-        number={"suffix": "%"},
-        title={"text": "Beginner-friendly score"},
-        gauge={
-            "axis": {"range": [0, 100]},
-            "bar": {"color": color},
-            "steps": [{"range": [0, 50], "color": "#fee2e2"},
-                      {"range": [50, 100], "color": "#dcfce7"}],
-            "threshold": {"line": {"color": "#0f172a", "width": 3},
-                          "thickness": 0.8, "value": 50},
-        },
-    ))
-    fig.update_layout(height=290, margin=dict(l=20, r=20, t=70, b=10))
-    return fig
+@st.cache_resource
+def load_network():
+    saved = torch.load("models/best_model.pth", map_location="cpu", weights_only=True)
+    network = RepoClassifier(saved["input_size"], saved["hidden1"], saved["hidden2"],
+                             saved["dropout"])
+    network.load_state_dict(saved["model_state_dict"])
+    network.eval()
+    return network, joblib.load("models/preprocessor.joblib")
+
+
+def network_scores(X):
+    network, preprocessor = load_network()
+    features = torch.tensor(preprocessor.transform(X), dtype=torch.float32)
+    with torch.no_grad():
+        return torch.softmax(network(features), dim=1)[:, 1].numpy()
 
 
 @st.cache_data(ttl=600, show_spinner=False)
-def search_repos(language, lo, hi, page):
-    q = f"language:{language} stars:{lo}..{hi} fork:false archived:false pushed:>2024-01-01"
-    params = {"q": q, "sort": "updated", "order": "desc", "per_page": 50, "page": page}
-    r = requests.get("https://api.github.com/search/repositories",
-                     headers=HEADERS, params=params, timeout=30)
-    r.raise_for_status()
-    return r.json().get("items", [])
+def search_repos(language, low, high, page):
+    query = f"language:{language} stars:{low}..{high} fork:false archived:false pushed:>2024-01-01"
+    response = requests.get(
+        "https://api.github.com/search/repositories", headers=HEADERS, timeout=30,
+        params={"q": query, "sort": "updated", "order": "desc", "per_page": 50, "page": page})
+    response.raise_for_status()
+    return response.json().get("items", [])
 
 
 @st.cache_data
 def load_training_data():
-    try:
-        df = pd.read_csv("data/raw/repos_raw.csv")
-    except FileNotFoundError:
-        return None
-    df["Beginner-friendly"] = df["good_first_issue_count"].ge(1).map({True: "Yes", False: "No"})
+    df = pd.read_csv("data/raw/repos_raw.csv")
+    df["friendly"] = df["good_first_issue_count"] >= 1
     return df
 
 
-def load_metrics():
-    """Test-set metrics written by the evaluation notebook."""
-    path = os.path.join("models", "metrics.json")
-    if os.path.exists(path):
-        with open(path) as f:
-            return json.load(f)
-    return None
+def load_json(name):
+    path = os.path.join("models", name)
+    if not os.path.exists(path):
+        return None
+    with open(path) as file:
+        return json.load(file)
 
 
-with st.sidebar:
-    st.header("About")
-    st.write(
-        "A Random Forest pipeline (Scikit-learn) trained on 1200 public GitHub "
-        "repositories predicts whether a repo is beginner-friendly, meaning it has "
-        "open 'good first issue' issues."
-    )
-    st.write("Training range: repos with 50 to 10,000 stars.")
-    st.write("Predictions outside this range are not reliable.")
-
-tab1, tab2, tab3 = st.tabs(["Check a repo", "Discover repos", "Insights"])
-
-# ------------------------------------------------------------------ Tab 1
-with tab1:
-    st.subheader("Is this repository beginner-friendly?")
-    text = st.text_input("GitHub repo (owner/repo or full URL)", placeholder="owner/repo")
-
-    if st.button("Predict", type="primary") and text:
-        name = parse_repo_name(text)
-        if name is None:
-            st.error("Please use the format owner/repo or paste a GitHub URL.")
-        else:
-            try:
-                repo = fetch_repo(name)
-                X = build_features(repo)
-                prob = float(model.predict_proba(X)[0][1])
-
-                st.markdown(f"### {repo['full_name']}")
-                if repo.get("description"):
-                    st.caption(repo["description"])
-
-                c1, c2, c3, c4 = st.columns(4)
-                c1.markdown(card("Stars", f"{repo['stargazers_count']:,}", AMBER), unsafe_allow_html=True)
-                c2.markdown(card("Forks", f"{repo['forks_count']:,}", CYAN), unsafe_allow_html=True)
-                c3.markdown(card("Open issues", f"{repo['open_issues_count']:,}", RED), unsafe_allow_html=True)
-                c4.markdown(card("Language", repo.get("language") or "n/a", INDIGO), unsafe_allow_html=True)
-
-                left, right = st.columns([1, 1])
-                with left:
-                    st.plotly_chart(gauge(prob), use_container_width=True)
-                with right:
-                    if prob >= 0.5:
-                        st.markdown(
-                            f'<div class="verdict good">Likely beginner-friendly '
-                            f'({prob * 100:.0f}% confidence)</div>', unsafe_allow_html=True)
-                    else:
-                        st.markdown(
-                            f'<div class="verdict bad">Probably not beginner-friendly '
-                            f'({prob * 100:.0f}% score)</div>', unsafe_allow_html=True)
-
-                    if not (TRAIN_MIN_STARS <= repo["stargazers_count"] <= TRAIN_MAX_STARS):
-                        st.warning(
-                            "This repo is outside the star range the model was trained on "
-                            "(50 to 10,000), so the prediction may be unreliable."
-                        )
-
-                    label_url = (repo["html_url"]
-                                 + "/issues?q=is%3Aopen+label%3A%22good+first+issue%22")
-                    st.markdown(f"[Open the repo]({repo['html_url']})")
-                    st.markdown(f"[See its 'good first issue' list]({label_url})")
-            except requests.HTTPError as e:
-                if e.response is not None and e.response.status_code == 404:
-                    st.error(f"Repository '{name}' was not found.")
-                else:
-                    st.error(f"GitHub API error: {e}")
-            except Exception as e:
-                st.error(f"Something went wrong: {e}")
-
-# ------------------------------------------------------------------ Tab 2
-with tab2:
-    st.subheader("Find beginner-friendly repositories")
-    col1, col2, col3 = st.columns([1, 2, 1])
-    language = col1.selectbox("Language", LANGUAGES)
-    lo, hi = col2.slider("Stars range", TRAIN_MIN_STARS, TRAIN_MAX_STARS, (100, 3000), step=50)
-    page = col3.number_input("Page", min_value=1, max_value=10, value=1, step=1)
-
-    if st.button("Search", type="primary"):
-        try:
-            with st.spinner("Searching GitHub and scoring repositories..."):
-                items = search_repos(language, lo, hi, int(page))
-            if not items:
-                st.warning("No repositories found. Try a different range.")
-            else:
-                X = pd.concat([build_features(it) for it in items], ignore_index=True)
-                probs = model.predict_proba(X)[:, 1]
-                out = pd.DataFrame({
-                    "Name": [it["full_name"] for it in items],
-                    "Repository": [it["html_url"] for it in items],
-                    "Description": [it.get("description") or "" for it in items],
-                    "Stars": [it["stargazers_count"] for it in items],
-                    "Open issues": [it["open_issues_count"] for it in items],
-                    "Beginner score": (probs * 100).round(0),
-                }).sort_values("Beginner score", ascending=False).reset_index(drop=True)
-
-                m1, m2, m3 = st.columns(3)
-                m1.markdown(card("Repos scored", len(out), INDIGO), unsafe_allow_html=True)
-                m2.markdown(card("Avg beginner score", f"{out['Beginner score'].mean():.0f}%", AMBER),
-                            unsafe_allow_html=True)
-                m3.markdown(card("Likely beginner-friendly",
-                                 int((out['Beginner score'] >= 50).sum()), GREEN),
-                            unsafe_allow_html=True)
-
-                ch1, ch2 = st.columns(2)
-                top = out.head(10).sort_values("Beginner score")
-                fig_bar = px.bar(top, x="Beginner score", y="Name", orientation="h",
-                                 color="Beginner score", color_continuous_scale="RdYlGn",
-                                 range_color=[0, 100], title="Top 10 matches")
-                fig_bar.update_layout(height=420, coloraxis_showscale=False,
-                                      yaxis_title=None, margin=dict(l=10, r=10, t=50, b=10))
-                ch1.plotly_chart(fig_bar, use_container_width=True)
-
-                fig_sc = px.scatter(out, x="Stars", y="Beginner score", color="Beginner score",
-                                    size=(out["Open issues"] + 1), size_max=28,
-                                    hover_name="Name", log_x=True,
-                                    color_continuous_scale="RdYlGn", range_color=[0, 100],
-                                    title="Stars vs beginner score (bubble size = open issues)")
-                fig_sc.update_layout(height=420, margin=dict(l=10, r=10, t=50, b=10))
-                ch2.plotly_chart(fig_sc, use_container_width=True)
-
-                st.markdown("#### All results (best matches first)")
-                st.dataframe(
-                    out.drop(columns=["Name"]),
-                    hide_index=True,
-                    use_container_width=True,
-                    column_config={
-                        "Repository": st.column_config.LinkColumn(
-                            "Repository", display_text=r"https://github.com/(.*)"),
-                        "Beginner score": st.column_config.ProgressColumn(
-                            "Beginner score", min_value=0, max_value=100, format="%d%%"),
-                    },
-                )
-        except requests.HTTPError as e:
-            st.error(f"GitHub API error (maybe rate limit, wait a minute): {e}")
-        except Exception as e:
-            st.error(f"Something went wrong: {e}")
-
-# ------------------------------------------------------------------ Tab 3
-with tab3:
-    st.subheader("Model results and dataset insights")
-
-    M = load_metrics()
-    data = load_training_data()
-    left, right = st.columns(2)
-
-    if M is None:
-        st.info("models/metrics.json not found. Run the evaluation notebook to create it.")
+def show_api_error(error, name=None):
+    status = error.response.status_code if error.response is not None else None
+    if status == 404:
+        st.error(f"{name} was not found. Check the spelling, or that the repository is public.")
+    elif status in (403, 429):
+        st.error("GitHub's request limit has been reached. Wait a minute, then try again.")
+    elif status == 401:
+        st.error("GitHub rejected the access token. Update GITHUB_TOKEN in the app secrets.")
     else:
-        a, b, c, d = st.columns(4)
-        a.markdown(card("Accuracy", f"{M['accuracy']:.3f}", INDIGO), unsafe_allow_html=True)
-        b.markdown(card("Precision", f"{M['precision']:.3f}", GREEN), unsafe_allow_html=True)
-        c.markdown(card("Recall", f"{M['recall']:.3f}", AMBER), unsafe_allow_html=True)
-        d.markdown(card("F1-score", f"{M['f1']:.3f}", CYAN), unsafe_allow_html=True)
+        st.error(f"GitHub could not complete the request (status {status}). Try again.")
 
-        fig_cm = px.imshow(M["confusion_matrix"], text_auto=True, color_continuous_scale="Blues",
-                           x=["Not beginner", "Beginner-friendly"],
-                           y=["Not beginner", "Beginner-friendly"],
-                           labels=dict(x="Predicted", y="Actual", color="Count"),
-                           title="Confusion matrix (test set)")
-        fig_cm.update_layout(height=380, margin=dict(l=10, r=10, t=50, b=10))
-        left.plotly_chart(fig_cm, use_container_width=True)
 
-    if data is None:
-        right.info("Training CSV (data/raw/repos_raw.csv) not found, dataset charts are hidden.")
+def style_chart(fig, height):
+    fig.update_layout(
+        height=height, margin=dict(l=8, r=8, t=16, b=8), plot_bgcolor="#fff",
+        paper_bgcolor="#fff", font=dict(family="Instrument Sans, sans-serif", size=14, color=INK),
+        legend=dict(orientation="h", y=1.12, x=0, title=None))
+    fig.update_xaxes(gridcolor="#E9F0EE", linecolor=LINE, zeroline=False)
+    fig.update_yaxes(gridcolor="#E9F0EE", linecolor=LINE, zeroline=False)
+    return fig
+
+
+def score_row(name, probability):
+    percent = probability * 100
+    return (f'<div class="scale-row"><div class="who">{name}</div>'
+            f'<div class="track"><div class="fill" style="width:{percent:.1f}%;'
+            f'background:{MODEL_COLORS[name]}"></div><div class="half"></div></div>'
+            f'<div class="pct">{percent:.0f}%</div></div>')
+
+
+def show_repo(repo):
+    features = build_features(repo)
+    forest = float(model.predict_proba(features)[0][1])
+    network = float(network_scores(features)[0])
+
+    facts = [("Stars", f"{repo['stargazers_count']:,}"), ("Forks", f"{repo['forks_count']:,}"),
+             ("Open issues", f"{repo['open_issues_count']:,}"),
+             ("Language", escape(repo.get("language") or "Not set"))]
+    st.markdown(
+        f'<div class="repo-name">{escape(repo["full_name"])}</div>'
+        f'<div class="repo-about">{escape(repo.get("description") or "No description")}</div>'
+        '<div class="facts">' + "".join(f"<span>{k}<b>{v}</b></span>" for k, v in facts) + "</div>",
+        unsafe_allow_html=True)
+
+    if network >= 0.5 and forest >= 0.5:
+        style, text = "yes", "Likely beginner-friendly. Both models agree."
+    elif network < 0.5 and forest < 0.5:
+        style, text = "no", "Probably not beginner-friendly. Both models agree."
     else:
-        cmap = {"Yes": GREEN, "No": RED}
-        fig_pie = px.pie(data, names="Beginner-friendly", hole=0.55,
-                         color="Beginner-friendly", color_discrete_map=cmap,
-                         title="Class balance in the dataset")
-        fig_pie.update_layout(height=380, margin=dict(l=10, r=10, t=50, b=10))
-        right.plotly_chart(fig_pie, use_container_width=True)
+        winner = "beginner-friendly" if forest >= 0.5 else "not beginner-friendly"
+        style = "split"
+        text = f"The models disagree. The Random Forest, more accurate in testing, says {winner}."
+    st.markdown(
+        f'<div class="verdict {style}">{text}</div><div class="scale">'
+        + score_row(NETWORK, network) + score_row(FOREST, forest)
+        + '<div class="scale-note">Estimated chance of being beginner-friendly. '
+          'The dark line marks 50%, where the answer changes.</div></div>',
+        unsafe_allow_html=True)
 
-        rate = (data.groupby("language")["good_first_issue_count"]
-                    .apply(lambda s: (s >= 1).mean() * 100)
-                    .reset_index(name="Beginner-friendly repos (%)")
-                    .sort_values("Beginner-friendly repos (%)"))
-        l2, r2 = st.columns(2)
-        fig_lang = px.bar(rate, x="Beginner-friendly repos (%)", y="language", orientation="h",
-                          color="Beginner-friendly repos (%)", color_continuous_scale="Viridis",
-                          title="Share of beginner-friendly repos by language")
-        fig_lang.update_layout(height=380, coloraxis_showscale=False, yaxis_title=None,
-                               margin=dict(l=10, r=10, t=50, b=10))
-        l2.plotly_chart(fig_lang, use_container_width=True)
+    if not MIN_STARS <= repo["stargazers_count"] <= MAX_STARS:
+        st.warning("The models learned from repositories with 50 to 10,000 stars. "
+                   "This one is outside that range, so treat the scores with caution.")
 
-        fig_box = px.box(data, x="Beginner-friendly", y="stars", color="Beginner-friendly",
-                         color_discrete_map=cmap, log_y=True,
-                         title="Stars distribution (log scale)")
-        fig_box.update_layout(height=380, showlegend=False, margin=dict(l=10, r=10, t=50, b=10))
-        r2.plotly_chart(fig_box, use_container_width=True)
+    left, right, _ = st.columns([1.3, 1.1, 2])
+    left.link_button("See good first issues", type="primary", width="stretch",
+                     url=repo["html_url"]
+                     + "/issues?q=is%3Aopen+label%3A%22good+first+issue%22")
+    right.link_button("Open on GitHub", repo["html_url"], width="stretch")
+
+
+def check_page():
+    st.subheader("Check a repository")
+    with st.form("check", border=False):
+        field, button = st.columns([5, 1], vertical_alignment="bottom")
+        text = field.text_input("Repository name or GitHub link", placeholder="owner/repository")
+        submitted = button.form_submit_button("Check", type="primary", width="stretch")
+
+    example = st.pills("Or try one of these", EXAMPLES, key="example")
+    if submitted and text:
+        st.session_state["checked"] = text
+    elif example and example != st.session_state.get("last_example"):
+        st.session_state["checked"] = example
+    st.session_state["last_example"] = example
+
+    chosen = st.session_state.get("checked")
+    if not chosen:
+        return
+    name = parse_repo_name(chosen)
+    if name is None:
+        st.error("Enter it as owner/repository, or paste the full GitHub link.")
+        return
+    try:
+        with st.spinner("Reading the repository from GitHub"):
+            repo = fetch_repo(name)
+        show_repo(repo)
+    except requests.HTTPError as error:
+        show_api_error(error, name)
+    except requests.RequestException:
+        st.error("GitHub could not be reached. Check the connection and try again.")
+
+
+def discover_page():
+    st.subheader("Discover projects")
+    with st.form("discover", border=False):
+        first, second, third, fourth = st.columns([1.2, 2.4, .8, 1], vertical_alignment="bottom")
+        language = first.selectbox("Language", LANGUAGES)
+        low, high = second.slider("Stars", MIN_STARS, MAX_STARS, (100, 3000), step=50)
+        page = third.number_input("Page", 1, 10, 1)
+        submitted = fourth.form_submit_button("Find projects", type="primary", width="stretch")
+
+    if not submitted:
+        st.caption("Pick a language and a star range. The 50 most recently updated projects "
+                   "are scored and ranked for you.")
+        return
+    try:
+        with st.spinner("Searching GitHub and scoring projects"):
+            items = search_repos(language, low, high, int(page))
+    except requests.HTTPError as error:
+        show_api_error(error)
+        return
+    except requests.RequestException:
+        st.error("GitHub could not be reached. Check the connection and try again.")
+        return
+    if not items:
+        st.info("No projects matched. Try a wider star range or an earlier page.")
+        return
+
+    features = pd.concat([build_features(item) for item in items], ignore_index=True)
+    table = pd.DataFrame({
+        "Repository": [item["html_url"] for item in items],
+        "Description": [item.get("description") or "" for item in items],
+        "Stars": [item["stargazers_count"] for item in items],
+        FOREST: (model.predict_proba(features)[:, 1] * 100).round(),
+        NETWORK: (network_scores(features) * 100).round(),
+    }).sort_values(FOREST, ascending=False).reset_index(drop=True)
+
+    likely = int(((table[FOREST] >= 50) & (table[NETWORK] >= 50)).sum())
+    st.markdown(f"**{likely} of {len(table)} projects** are rated beginner-friendly by both "
+                "models. The list is ranked by the Random Forest, the more accurate one.")
+    bar = {"min_value": 0, "max_value": 100, "format": "%d%%"}
+    st.dataframe(table, hide_index=True, width="stretch", height=min(560, 38 + 35 * len(table)), column_config={
+        "Repository": st.column_config.LinkColumn(
+            width="medium", display_text=r"https://github.com/(.*)"),
+        "Description": st.column_config.TextColumn(width="large"),
+        "Stars": st.column_config.NumberColumn(format="localized"),
+        FOREST: st.column_config.ProgressColumn(color=GOLD, **bar),
+        NETWORK: st.column_config.ProgressColumn(color=TEAL, **bar)})
+
+
+def results_page():
+    network, forest = load_json("test_metrics.json"), load_json("metrics.json")
+    history, data = load_json("training_history.json"), load_training_data()
+    if not (network and forest and history):
+        st.info("Results are missing. Run python -m src.train, then python -m src.evaluate.")
+        return
+
+    st.subheader("The Random Forest is more accurate")
+    st.markdown(f"On 240 repositories neither model had seen, the Random Forest was right "
+                f"**{forest['accuracy']:.0%}** of the time and the PyTorch network "
+                f"**{network['accuracy']:.0%}**. Tree models often do better on small tables "
+                "like this one.")
+    names = ["accuracy", "precision", "recall", "f1"]
+    labels = ["Accuracy", "Precision", "Recall", "F1 score"]
+    fig = go.Figure([
+        go.Bar(name=label, x=labels, y=[scores[n] for n in names], marker_color=MODEL_COLORS[label],
+               text=[f"{scores[n]:.2f}" for n in names], textposition="outside", cliponaxis=False)
+        for label, scores in [(NETWORK, network), (FOREST, forest)]])
+    fig.update_layout(barmode="group", bargap=.35)
+    fig.update_yaxes(range=[0, 1])
+    st.plotly_chart(style_chart(fig, 360), width="stretch")
+
+    left, right = st.columns(2, gap="large")
+    with left:
+        best = history["val_loss"].index(min(history["val_loss"])) + 1
+        st.subheader("How the network learned")
+        st.markdown(f"Validation loss is lowest at epoch {best}. After that the network starts "
+                    "to memorise the training data, so the weights from that epoch are kept.")
+        epochs = list(range(1, len(history["val_loss"]) + 1))
+        fig = go.Figure([
+            go.Scatter(name="Training loss", x=epochs, y=history["train_loss"],
+                       line=dict(color=MUTED, width=2.5, dash="dot")),
+            go.Scatter(name="Validation loss", x=epochs, y=history["val_loss"],
+                       line=dict(color=TEAL, width=3))])
+        fig.add_vline(x=best, line_color=INK, line_width=1.5, annotation_text=f"Epoch {best}",
+                      annotation_position="top right")
+        fig.update_xaxes(title="Epoch")
+        fig.update_yaxes(title="Loss")
+        st.plotly_chart(style_chart(fig, 360), width="stretch")
+    with right:
+        matrix = network["confusion_matrix"]
+        st.subheader("Where the network is right")
+        st.markdown(f"It found {matrix[1][1]} of {sum(matrix[1])} beginner-friendly repositories "
+                    f"and wrongly suggested {matrix[0][1]} others.")
+        fig = px.imshow(matrix, text_auto=True, aspect="auto",
+                        color_continuous_scale=["#E8F1EF", TEAL],
+                        x=["Not friendly", "Friendly"], y=["Not friendly", "Friendly"],
+                        labels=dict(x="Predicted", y="Actual", color="Repositories"))
+        fig.update_traces(textfont_size=22)
+        fig.update_layout(coloraxis_showscale=False)
+        st.plotly_chart(style_chart(fig, 360), width="stretch")
+
+    st.subheader("The data behind the models")
+    st.markdown(f"{len(data):,} public repositories in {data['language'].nunique()} languages. "
+                f"{data['friendly'].sum()} had an open good first issue and "
+                f"{(~data['friendly']).sum()} did not.")
+    share = (data.groupby("language")["friendly"].mean() * 100).sort_values()
+    fig = go.Figure(go.Bar(x=share.values, y=share.index, orientation="h", marker_color=TEAL,
+                           text=[f"{v:.0f}%" for v in share.values], textposition="outside"))
+    fig.update_xaxes(title="Beginner-friendly repositories in the dataset", ticksuffix="%",
+                     range=[0, 100])
+    st.plotly_chart(style_chart(fig, 360), width="stretch")
+    st.caption("About half of the repositories were collected with a good first issue filter, so "
+               "these shares are higher than on GitHub as a whole.")
+
+
+check_tab, discover_tab, results_tab = st.tabs(["Check a repository", "Discover projects",
+                                                "Model results"])
+with check_tab:
+    check_page()
+with discover_tab:
+    discover_page()
+with results_tab:
+    results_page()

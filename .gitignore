@@ -5,3 +5,4 @@ __pycache__/
 .ipynb_checkpoints/
 mlruns/
 mlflow.db
+.streamlit/secrets.toml
