@@ -1,0 +1,14 @@
+{
+    "experiment": 27,
+    "lr": 0.002368187221786679,
+    "batch_size": 32,
+    "hidden1": 64,
+    "hidden2": 32,
+    "dropout": 0.3250072209637667,
+    "optimizer": "Adam",
+    "use_stars": true,
+    "best_epoch": 9,
+    "best_val_loss": 0.6146,
+    "val_accuracy": 0.7031,
+    "val_f1": 0.7107
+}
