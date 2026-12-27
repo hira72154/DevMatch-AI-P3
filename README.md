@@ -1,4 +1,4 @@
-﻿# DevMatch AI – Project 3
+# DevMatch AI – Project 3
 
 ## PyTorch and MLflow Extension
 
@@ -32,10 +32,10 @@ The PyTorch model, training, evaluation, hyperparameter tuning and MLflow tracki
 
 | Metric    | Random Forest (baseline) | PyTorch Neural Network |
 | --------- | ------------------------ | ---------------------- |
-| Accuracy  | 82.08%                   | 67.50%                 |
-| Precision | 80.74%                   | 69.67%                 |
-| Recall    | 86.51%                   | 67.46%                 |
-| F1 Score  | 83.52%                   | 68.55%                 |
+| Accuracy  | 82.08%                   | 66.25%                 |
+| Precision | 80.74%                   | 67.44%                 |
+| Recall    | 86.51%                   | 69.05%                 |
+| F1 Score  | 83.52%                   | 68.24%                 |
 
 The Random Forest baseline performs better than the PyTorch model on this dataset.
 
@@ -47,7 +47,23 @@ The Random Forest baseline performs better than the PyTorch model on this datase
 - Learning rate: 0.00237, batch size: 32, hidden layers: 64 and 32
 - Dropout: 0.325, optimizer: Adam, use stars: True
 
-These are validation scores. The test results above come from the model configured in `src/train.py`, not from the Optuna best settings.
+These are validation scores. `src/train.py` trains the final model with these settings, and the test results above come from that model.
+
+An earlier model (learning rate 0.001, batch size 64, dropout 0.5) was tested first and scored 67.50% accuracy. The final settings were chosen by validation accuracy, not by the test score. The difference is small for 240 test rows.
+
+## Overfitting
+
+Validation loss is lowest at epoch 9 (0.6146). After that the training loss keeps falling while the validation loss rises. Dropout and early stopping (patience 10) are used, and the weights from epoch 9 are kept.
+
+## Limitations
+
+- Stars partly reveal the target because of how the data was collected: only the top repositories of each star range were fetched. Results without stars are lower.
+- The dataset is small (1,200 rows), which suits tree models better than neural networks.
+
+## Team
+
+- Noor Alishba: data preparation, splits, PyTorch Dataset, neural network (`src/data.py`, `src/dataset.py`, `src/model.py`)
+- Hira Nadeem: DataLoader, training, tuning, MLflow tracking, evaluation (`src/train.py`, `src/tune.py`, `src/evaluate.py`, `src/tracking.py`)
 
 ## Experiment Tracking
 
@@ -77,6 +93,9 @@ python -m src.tune
 python -m src.train
 python -m src.evaluate
 python predict_live.py scikit-learn/scikit-learn
+python predict_from_mlflow.py
+mlflow ui --backend-store-uri sqlite:///mlflow.db
+streamlit run app.py
 ```
 
 On Windows PowerShell, run `$env:PYTHONUTF8="1"` first.
