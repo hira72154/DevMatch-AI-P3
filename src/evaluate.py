@@ -1,4 +1,3 @@
-
 """Evaluate the final DevMatch AI PyTorch model on the held-out test set."""
 
 import json
@@ -24,6 +23,7 @@ from sklearn.metrics import (
 
 from src.data import prepare_data
 from src.model import RepoClassifier
+from src.tracking import setup_mlflow
 from src.dataset import RepoDataset
 from torch.utils.data import DataLoader
 
@@ -47,8 +47,7 @@ print("Using device:", device)
 
 # -------------------- MLFLOW SETUP --------------------
 
-mlflow.set_tracking_uri("sqlite:///mlflow.db")
-mlflow.set_experiment("DevMatch-AI-P3-Evaluation")
+setup_mlflow("DevMatch-AI-P3-Evaluation")
 
 
 # -------------------- LOAD SAVED MODEL --------------------

@@ -1,4 +1,3 @@
-
 """Train and track the DevMatch AI PyTorch classifier with MLflow."""
 
 import copy
@@ -19,6 +18,7 @@ from sklearn.metrics import accuracy_score, f1_score, confusion_matrix, Confusio
 from src.data import prepare_data, PREPROCESSOR_PATH
 from src.dataset import RepoDataset
 from src.model import RepoClassifier
+from src.tracking import setup_mlflow
 
 
 # -------------------- CONFIGURATION --------------------
@@ -45,8 +45,7 @@ print("Using device:", device)
 
 # -------------------- MLFLOW SETUP --------------------
 
-mlflow.set_tracking_uri("sqlite:///mlflow.db")
-mlflow.set_experiment("DevMatch-AI-P3-Training")
+setup_mlflow("DevMatch-AI-P3-Training")
 
 
 # -------------------- LOAD DATA --------------------
